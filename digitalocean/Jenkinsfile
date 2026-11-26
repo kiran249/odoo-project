@@ -1,0 +1,290 @@
+// Odoo 18 platform on a self-managed Kubernetes cluster on DigitalOcean
+// droplets (kubeadm: 2 control planes, 4 workers). See digitalocean/README.md.
+//
+// Flow: build the Odoo image -> push it to the private registry as
+// <git-sha>-<build> and latest -> pull the image back and resolve its digest
+// -> helm upgrade with that exact digest -> smoke test.
+// With BUILD_IMAGE off, the pipeline only pulls `latest` (or IMAGE_TAG) from
+// the registry and deploys it.
+//
+// Agent tools: docker, kubectl, helm 3, jq, git.
+// Jenkins credentials:
+//   REGISTRY_CREDENTIALS_ID       Username with password. For the DigitalOcean
+//                                 Container Registry, an API token as both
+//                                 username and password (read/write).
+//   REGISTRY_PULL_CREDENTIALS_ID  Optional, same type: the read-only token the
+//                                 cluster pulls with. Empty = the one above.
+//   KUBECONFIG_CREDENTIALS_ID     Secret file: the kubeconfig made by
+//                                 digitalocean/cluster/create-jenkins-kubeconfig.sh
+
+def withRegistry(Closure body) {
+    withCredentials([usernamePassword(credentialsId: params.REGISTRY_CREDENTIALS_ID,
+                                      usernameVariable: 'REGISTRY_USER',
+                                      passwordVariable: 'REGISTRY_PASSWORD')]) {
+        sh '''
+            set -e
+            mkdir -p "$DOCKER_CONFIG"
+            printf '%s' "$REGISTRY_PASSWORD" | docker login --username "$REGISTRY_USER" --password-stdin "${REGISTRY%%/*}"
+        '''
+        body()
+    }
+}
+
+def withCluster(Closure body) {
+    withCredentials([file(credentialsId: params.KUBECONFIG_CREDENTIALS_ID, variable: 'KUBECONFIG')]) {
+        body()
+    }
+}
+
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+        timeout(time: 90, unit: 'MINUTES')
+    }
+
+    parameters {
+        choice(name: 'ENVIRONMENT', choices: ['prod'], description: 'Values from digitalocean/environments/<env>; namespace odoo-<env>')
+        choice(name: 'ACTION', choices: ['deploy', 'destroy'], description: 'destroy removes the release but keeps the volumes')
+        string(name: 'REGISTRY', defaultValue: 'registry.digitalocean.com/my-registry', description: 'Private registry and namespace, e.g. registry.digitalocean.com/<registry-name>')
+        string(name: 'IMAGE_NAME', defaultValue: 'odoo', description: 'Repository for the Odoo image (REGISTRY/IMAGE_NAME)')
+        string(name: 'MINIO_IMAGE_NAME', defaultValue: 'minio', description: 'Repository for the MinIO image built from source')
+        string(name: 'REGISTRY_CREDENTIALS_ID', defaultValue: 'do-registry', description: 'Jenkins username/password credential to push to the registry')
+        string(name: 'REGISTRY_PULL_CREDENTIALS_ID', defaultValue: '', description: 'Credential the cluster pulls images with (empty = REGISTRY_CREDENTIALS_ID)')
+        string(name: 'KUBECONFIG_CREDENTIALS_ID', defaultValue: 'do-k8s-kubeconfig', description: 'Jenkins secret file credential holding the cluster kubeconfig')
+        booleanParam(name: 'BUILD_IMAGE', defaultValue: true, description: 'Build and push a new Odoo image. Off = deploy the latest image already in the registry')
+        string(name: 'IMAGE_TAG', defaultValue: '', description: 'With BUILD_IMAGE off: tag to deploy (empty = latest)')
+        booleanParam(name: 'REQUIRE_APPROVAL', defaultValue: false, description: 'Wait for a manual approval before changing the cluster')
+        booleanParam(name: 'DEPLOY_MONITORING', defaultValue: true, description: 'Install/upgrade kube-prometheus-stack + blackbox exporter')
+        string(name: 'GRAFANA_SSO_ENV', defaultValue: 'prod', description: 'Environment whose Keycloak Grafana uses for login')
+        string(name: 'ODOO_UPDATE_MODULES', defaultValue: '', description: 'Comma-separated Odoo modules to upgrade (-u) during this deploy, e.g. my_module or all')
+    }
+
+    environment {
+        NAMESPACE = "odoo-${params.ENVIRONMENT}"
+        VALUES_FILE = "${WORKSPACE}/digitalocean/environments/${params.ENVIRONMENT}/values.yaml"
+        KPS_VALUES = "${WORKSPACE}/digitalocean/monitoring/kube-prometheus-stack-values.yaml"
+        // Registry login stays in the workspace, not in the agent's home
+        DOCKER_CONFIG = "${WORKSPACE}/.docker"
+        PULL_SECRET = 'regcred'
+        // MinIO release built from source (docker/minio/Dockerfile); built once per release
+        MINIO_RELEASE = 'RELEASE.2025-10-15T17-29-55Z'
+        // Pin these once you have a known-good version: helm search repo prometheus-community
+        KPS_CHART_VERSION = ''
+        BLACKBOX_CHART_VERSION = ''
+    }
+
+    stages {
+        stage('Check tools') {
+            steps {
+                sh '''
+                    set -e
+                    for tool in docker kubectl helm jq git; do
+                        command -v "$tool" >/dev/null || { echo "Missing tool on agent: $tool"; exit 1; }
+                    done
+                    helm version --short
+                    kubectl version --client
+                '''
+            }
+        }
+
+        stage('Validate') {
+            steps {
+                sh '''
+                    set -e
+                    helm lint helm/odoo-platform -f "$VALUES_FILE"
+                    helm template odoo-platform helm/odoo-platform -n "$NAMESPACE" -f "$VALUES_FILE" > /dev/null
+                    for f in scripts/*.sh digitalocean/cluster/*.sh docker/odoo/scripts/init-db.sh; do bash -n "$f"; done
+                '''
+                script {
+                    env.IMAGE_REPOSITORY = "${params.REGISTRY}/${params.IMAGE_NAME}"
+                    env.MINIO_IMAGE = "${params.REGISTRY}/${params.MINIO_IMAGE_NAME}:${env.MINIO_RELEASE}"
+                    def gitSha = sh(returnStdout: true, script: 'git rev-parse --short=8 HEAD').trim()
+                    env.BUILD_TAG_NAME = "${gitSha}-${env.BUILD_NUMBER}"
+                    // Not named IMAGE_TAG: build parameters shadow env vars of the same name in sh steps
+                    env.SOURCE_TAG = params.BUILD_IMAGE ? env.BUILD_TAG_NAME : (params.IMAGE_TAG?.trim() ?: 'latest')
+                }
+            }
+        }
+
+        stage('Build & push images') {
+            when { allOf { expression { params.ACTION == 'deploy' }; expression { params.BUILD_IMAGE } } }
+            steps {
+                withRegistry {
+                    sh '''
+                        set -e
+                        # MinIO: only built when this release is not in the registry yet
+                        if docker manifest inspect "$MINIO_IMAGE" >/dev/null 2>&1; then
+                            echo "MinIO image $MINIO_IMAGE already in the registry"
+                        else
+                            docker build --pull --build-arg MINIO_RELEASE="$MINIO_RELEASE" -t "$MINIO_IMAGE" docker/minio
+                            docker push "$MINIO_IMAGE"
+                        fi
+
+                        docker build --pull -f docker/odoo/Dockerfile \
+                            --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
+                            --label org.opencontainers.image.version="$BUILD_TAG_NAME" \
+                            -t "$IMAGE_REPOSITORY:$BUILD_TAG_NAME" \
+                            -t "$IMAGE_REPOSITORY:latest" .
+                        docker push "$IMAGE_REPOSITORY:$BUILD_TAG_NAME"
+                        docker push "$IMAGE_REPOSITORY:latest"
+                    '''
+                }
+            }
+        }
+
+        stage('Pull image') {
+            when { expression { params.ACTION == 'deploy' } }
+            steps {
+                withRegistry {
+                    sh '''
+                        set -e
+                        if [ "$BUILD_IMAGE" != "true" ] && ! docker manifest inspect "$MINIO_IMAGE" >/dev/null 2>&1; then
+                            echo "MinIO image $MINIO_IMAGE is not in the registry: run once with BUILD_IMAGE on"
+                            exit 1
+                        fi
+                        # Pull what the registry serves for this tag right now, and
+                        # deploy it by digest so every pod runs exactly this image.
+                        docker pull "$IMAGE_REPOSITORY:$SOURCE_TAG"
+                        digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE_REPOSITORY:$SOURCE_TAG" \
+                                  | grep "^$IMAGE_REPOSITORY@" | head -n1 | cut -d@ -f2)"
+                        if [ -z "$digest" ]; then
+                            digest="$(docker buildx imagetools inspect "$IMAGE_REPOSITORY:$SOURCE_TAG" --format '{{json .Manifest}}' | jq -r .digest)"
+                        fi
+                        case "$digest" in sha256:*) ;; *) echo "Could not resolve the image digest"; exit 1 ;; esac
+                        echo "$SOURCE_TAG@$digest" > .deploy-tag
+                    '''
+                }
+                script {
+                    env.DEPLOY_TAG = readFile('.deploy-tag').trim()
+                    currentBuild.description = "${params.ENVIRONMENT}: ${env.DEPLOY_TAG}"
+                    echo "Deploying ${env.IMAGE_REPOSITORY}:${env.DEPLOY_TAG}"
+                }
+            }
+        }
+
+        stage('Connect to cluster') {
+            steps {
+                withCluster {
+                    sh 'kubectl get nodes -o wide'
+                }
+            }
+        }
+
+        stage('Approve') {
+            when { expression { params.REQUIRE_APPROVAL || params.ACTION == 'destroy' } }
+            steps {
+                timeout(time: 30, unit: 'MINUTES') {
+                    input message: "${params.ACTION} ${env.DEPLOY_TAG ?: ''} in ${env.NAMESPACE}?", ok: 'Proceed'
+                }
+            }
+        }
+
+        stage('Cluster prerequisites') {
+            when { expression { params.ACTION == 'deploy' } }
+            steps {
+                withCluster {
+                    sh '''
+                        set -e
+                        missing=0
+                        kubectl get storageclass do-block-storage-retain >/dev/null 2>&1 \
+                          || { echo "StorageClass do-block-storage-retain not found: run digitalocean/cluster/install-addons.sh"; missing=1; }
+                        kubectl get ingressclass traefik >/dev/null 2>&1 \
+                          || { echo "IngressClass traefik not found: run digitalocean/cluster/install-addons.sh"; missing=1; }
+                        kubectl get clusterissuer letsencrypt-prod >/dev/null 2>&1 \
+                          || echo "WARNING: ClusterIssuer letsencrypt-prod not found - no TLS certificates will be issued"
+                        exit "$missing"
+                    '''
+                }
+            }
+        }
+
+        stage('Secrets') {
+            when { expression { params.ACTION == 'deploy' } }
+            steps {
+                withCluster {
+                    sh 'scripts/create-secrets.sh "$NAMESPACE"'
+                    withCredentials([usernamePassword(credentialsId: params.REGISTRY_PULL_CREDENTIALS_ID?.trim() ?: params.REGISTRY_CREDENTIALS_ID,
+                                                      usernameVariable: 'PULL_USER',
+                                                      passwordVariable: 'PULL_PASSWORD')]) {
+                        sh '''
+                            set -e
+                            kubectl -n "$NAMESPACE" create secret docker-registry "$PULL_SECRET" \
+                              --docker-server="${REGISTRY%%/*}" \
+                              --docker-username="$PULL_USER" \
+                              --docker-password="$PULL_PASSWORD" \
+                              --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+                            echo "Image pull secret ${NAMESPACE}/${PULL_SECRET} is up to date."
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Monitoring stack') {
+            when { allOf { expression { params.ACTION == 'deploy' }; expression { params.DEPLOY_MONITORING } } }
+            steps {
+                withCluster {
+                    sh 'GRAFANA_SSO_NAMESPACE="odoo-${GRAFANA_SSO_ENV}" scripts/install-monitoring.sh'
+                }
+            }
+        }
+
+        stage('Deploy platform') {
+            when { expression { params.ACTION == 'deploy' } }
+            steps {
+                withCluster {
+                    // uses $VALUES_FILE and $MINIO_IMAGE
+                    sh 'scripts/deploy-app.sh "$ENVIRONMENT" "$IMAGE_REPOSITORY" "$DEPLOY_TAG" "$ODOO_UPDATE_MODULES"'
+                }
+            }
+        }
+
+        stage('Smoke test') {
+            when { expression { params.ACTION == 'deploy' } }
+            steps {
+                withCluster {
+                    sh 'scripts/smoke-test.sh "$NAMESPACE"'
+                }
+            }
+        }
+
+        stage('Destroy') {
+            when { expression { params.ACTION == 'destroy' } }
+            steps {
+                withCluster {
+                    sh 'helm uninstall odoo-platform -n "$NAMESPACE" --wait || true'
+                }
+            }
+        }
+    }
+
+    post {
+        failure {
+            script {
+                if (params.ACTION == 'deploy') {
+                    withCluster {
+                        sh '''
+                            echo "---- Diagnostics for $NAMESPACE ----"
+                            kubectl -n "$NAMESPACE" get pods,jobs,pvc,ingress,certificate -o wide || true
+                            kubectl -n "$NAMESPACE" get events --sort-by=.lastTimestamp | tail -40 || true
+                            kubectl -n "$NAMESPACE" logs job/odoo-init --all-containers --tail=200 || true
+                        '''
+                    }
+                }
+            }
+        }
+        success {
+            echo "Deployed ${env.IMAGE_REPOSITORY}:${env.DEPLOY_TAG} to ${env.NAMESPACE}"
+        }
+        always {
+            sh '''
+                [ -n "${IMAGE_REPOSITORY:-}" ] && docker image rm "$IMAGE_REPOSITORY:${BUILD_TAG_NAME:-none}" "$IMAGE_REPOSITORY:${SOURCE_TAG:-none}" "$IMAGE_REPOSITORY:latest" >/dev/null 2>&1 || true
+                rm -rf "$DOCKER_CONFIG" .deploy-tag
+            '''
+        }
+    }
+}

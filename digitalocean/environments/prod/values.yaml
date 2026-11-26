@@ -1,0 +1,82 @@
+# Odoo platform on the self-managed DigitalOcean cluster, sized for about 10
+# concurrent users with room to lose one worker node.
+#
+# Rule of thumb for Odoo: one HTTP worker serves ~6 concurrent users. Two pods
+# x 3 workers (6 workers) cover 10 users with headroom, and keep Odoo up when a
+# node or pod goes down.
+
+domains:
+  odoo: odoo.example.com
+  keycloak: auth.example.com
+  minioConsole: minio.example.com
+
+# DigitalOcean Volumes via the CSI driver; "retain" keeps the volume if a PVC
+# is deleted by mistake
+storageClass: do-block-storage-retain
+
+# Created by the Jenkins pipeline from the registry pull credential
+imagePullSecrets:
+  - name: regcred
+
+ingress:
+  className: traefik
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+  tls: true
+  tlsSecrets: true
+
+postgres:
+  storage: 20Gi
+  resources:
+    requests: { cpu: 500m, memory: 1Gi }
+    limits: { memory: 2Gi }
+  # 2 Odoo pods x (3 workers + cron + websocket) x db_maxconn 16 = 160 at most
+  config: |
+    max_connections = 200
+    shared_buffers = 512MB
+    effective_cache_size = 1536MB
+    work_mem = 8MB
+    maintenance_work_mem = 128MB
+  backup:
+    enabled: true
+    schedule: "0 2 * * *"
+    retentionDays: 14
+
+minio:
+  storage: 50Gi
+  resources:
+    requests: { cpu: 100m, memory: 512Mi }
+    limits: { memory: 1Gi }
+  # Keep the console private: kubectl -n odoo-prod port-forward svc/minio 9001
+  console:
+    ingress: false
+
+keycloak:
+  replicas: 2
+  grafanaUrl: https://grafana.example.com
+  resources:
+    requests: { cpu: 250m, memory: 1Gi }
+    limits: { memory: 1536Mi }
+
+odoo:
+  replicas: 2
+  workers: 3
+  maxCronThreads: 1
+  # Per-worker memory limits: a worker over the soft limit is recycled after
+  # its request, one over the hard limit is stopped at once.
+  extraConfig: |
+    db_maxconn = 16
+    limit_time_cpu = 600
+    limit_time_real = 1200
+    limit_memory_soft = 671088640
+    limit_memory_hard = 939524096
+  resources:
+    requests: { cpu: 500m, memory: 1536Mi }
+    limits: { memory: 3Gi }
+  autoscaling:
+    enabled: false
+  # Sessions live on each pod: a cookie keeps every user on one pod, and the
+  # nginx sidecar puts /websocket behind the same cookie as the pages.
+  stickySessions: true
+  proxySidecar:
+    enabled: true

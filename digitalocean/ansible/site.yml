@@ -1,0 +1,403 @@
+# Self-managed Kubernetes on DigitalOcean droplets with kubeadm.
+#
+#   ansible-playbook site.yml
+#
+# Safe to re-run: nodes that are already initialised or joined are skipped,
+# so the same command also adds new droplets after `terraform apply`.
+
+- name: Prepare every node
+  hosts: k8s
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Wait for cloud-init to finish
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+      failed_when: false
+
+    - name: Install base packages
+      ansible.builtin.apt:
+        name: [apt-transport-https, ca-certificates, curl, gpg, jq, conntrack, socat, ipvsadm]
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Turn swap off
+      ansible.builtin.command: swapoff -a
+      when: ansible_swaptotal_mb > 0
+      changed_when: true
+
+    - name: Keep swap off after reboot
+      ansible.builtin.replace:
+        path: /etc/fstab
+        regexp: '^([^#].*\sswap\s.*)$'
+        replace: '# \1'
+
+    - name: Load kernel modules at boot
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/kubernetes.conf
+        mode: "0644"
+        content: |
+          overlay
+          br_netfilter
+
+    - name: Load kernel modules now
+      ansible.builtin.command: "modprobe {{ item }}"
+      loop: [overlay, br_netfilter]
+      changed_when: false
+
+    - name: Kernel settings for Kubernetes networking
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-kubernetes.conf
+        mode: "0644"
+        content: |
+          net.bridge.bridge-nf-call-iptables  = 1
+          net.bridge.bridge-nf-call-ip6tables = 1
+          net.ipv4.ip_forward                 = 1
+          fs.inotify.max_user_instances       = 8192
+          fs.inotify.max_user_watches         = 524288
+      register: sysctl_conf
+
+    - name: Apply kernel settings
+      ansible.builtin.command: sysctl --system
+      when: sysctl_conf.changed
+      changed_when: true
+
+    # containerd 2.x from Docker's repository (Ubuntu's package is 1.7, which
+    # recent Kubernetes releases no longer support)
+    - name: Docker apt repository (containerd.io)
+      ansible.builtin.deb822_repository:
+        name: docker
+        types: [deb]
+        uris: https://download.docker.com/linux/ubuntu
+        suites: ["{{ ansible_distribution_release }}"]
+        components: [stable]
+        signed_by: https://download.docker.com/linux/ubuntu/gpg
+
+    - name: Kubernetes apt repository
+      ansible.builtin.deb822_repository:
+        name: kubernetes
+        types: [deb]
+        uris: "https://pkgs.k8s.io/core:/stable:/v{{ kubernetes_minor }}/deb/"
+        suites: [/]
+        signed_by: "https://pkgs.k8s.io/core:/stable:/v{{ kubernetes_minor }}/deb/Release.key"
+
+    - name: Install containerd and Kubernetes packages
+      ansible.builtin.apt:
+        name:
+          - containerd.io
+          - "kubelet={{ kubernetes_minor }}.*"
+          - "kubeadm={{ kubernetes_minor }}.*"
+          - "kubectl={{ kubernetes_minor }}.*"
+        update_cache: true
+        allow_change_held_packages: true
+
+    - name: Hold Kubernetes packages (upgrade them deliberately with kubeadm)
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop: [kubelet, kubeadm, kubectl]
+
+    - name: containerd configuration with systemd cgroups
+      ansible.builtin.shell: |
+        set -euo pipefail
+        mkdir -p /etc/containerd
+        containerd config default \
+          | sed 's/SystemdCgroup = false/SystemdCgroup = true/' > /etc/containerd/config.toml.new
+        if ! grep -q 'SystemdCgroup = true' /etc/containerd/config.toml.new; then
+          echo "SystemdCgroup setting not found in the default containerd config" >&2
+          exit 1
+        fi
+        if cmp -s /etc/containerd/config.toml.new /etc/containerd/config.toml; then
+          rm /etc/containerd/config.toml.new
+          echo unchanged
+        else
+          mv /etc/containerd/config.toml.new /etc/containerd/config.toml
+          echo changed
+        fi
+      args:
+        executable: /bin/bash
+      register: containerd_conf
+      changed_when: "'changed' in containerd_conf.stdout"
+
+    - name: Restart containerd
+      ansible.builtin.systemd_service:
+        name: containerd
+        state: restarted
+        enabled: true
+      when: containerd_conf.changed
+
+    - name: crictl talks to containerd
+      ansible.builtin.copy:
+        dest: /etc/crictl.yaml
+        mode: "0644"
+        content: |
+          runtime-endpoint: unix:///run/containerd/containerd.sock
+          image-endpoint: unix:///run/containerd/containerd.sock
+
+    - name: Enable kubelet
+      ansible.builtin.systemd_service:
+        name: kubelet
+        enabled: true
+
+    # --- API server endpoint (k8s-api.internal) ---------------------------
+    - name: Is this control plane already running an API server?
+      ansible.builtin.stat:
+        path: /etc/kubernetes/manifests/kube-apiserver.yaml
+      register: apiserver_manifest
+      when: inventory_hostname in groups['control_plane']
+
+    # Control planes use their own API server. A control plane that has not
+    # joined yet points at the first one until it joins (see below).
+    - name: Point {{ api_hostname }} at the API server (control planes)
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '\s{{ api_hostname | regex_escape }}$'
+        line: >-
+          {{ private_ip if (inventory_hostname == groups['control_plane'][0] or apiserver_manifest.stat.exists)
+             else hostvars[groups['control_plane'][0]].private_ip }} {{ api_hostname }}
+      when: inventory_hostname in groups['control_plane']
+
+    - name: Install HAProxy (workers)
+      ansible.builtin.apt:
+        name: haproxy
+      when: inventory_hostname in groups['workers']
+
+    - name: HAProxy in front of the control planes (workers)
+      ansible.builtin.template:
+        src: templates/haproxy.cfg.j2
+        dest: /etc/haproxy/haproxy.cfg
+        mode: "0644"
+        validate: haproxy -c -f %s
+      register: haproxy_conf
+      when: inventory_hostname in groups['workers']
+
+    - name: Start HAProxy (workers)
+      ansible.builtin.systemd_service:
+        name: haproxy
+        state: "{{ 'restarted' if haproxy_conf.changed else 'started' }}"
+        enabled: true
+      when: inventory_hostname in groups['workers']
+
+    - name: Point {{ api_hostname }} at the local HAProxy (workers)
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '\s{{ api_hostname | regex_escape }}$'
+        line: "127.0.0.1 {{ api_hostname }}"
+      when: inventory_hostname in groups['workers']
+
+
+- name: Initialise the first control plane
+  hosts: control_plane[0]
+  become: true
+  gather_facts: false
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  tasks:
+    - name: Read the installed kubeadm version
+      ansible.builtin.command: kubeadm version -o short
+      register: kubeadm_version
+      changed_when: false
+
+    - name: kubeadm configuration
+      ansible.builtin.template:
+        src: templates/kubeadm-init.yaml.j2
+        dest: /etc/kubernetes/kubeadm-init.yaml
+        mode: "0600"
+
+    - name: kubeadm init
+      ansible.builtin.command: kubeadm init --config /etc/kubernetes/kubeadm-init.yaml
+      args:
+        creates: /etc/kubernetes/admin.conf
+
+    - name: Directory for root's kubectl config
+      ansible.builtin.file:
+        path: /root/.kube
+        state: directory
+        mode: "0700"
+
+    - name: kubectl config for root
+      ansible.builtin.copy:
+        src: /etc/kubernetes/admin.conf
+        dest: /root/.kube/config
+        remote_src: true
+        mode: "0600"
+
+    - name: Wait for the API server
+      ansible.builtin.command: kubectl get --raw=/readyz
+      register: readyz
+      until: readyz.rc == 0
+      retries: 30
+      delay: 5
+      changed_when: false
+
+    - name: Download the Calico operator manifest
+      ansible.builtin.get_url:
+        url: "https://raw.githubusercontent.com/projectcalico/calico/{{ calico_version }}/manifests/tigera-operator.yaml"
+        dest: "/etc/kubernetes/tigera-operator-{{ calico_version }}.yaml"
+        mode: "0644"
+
+    - name: Install the Calico operator
+      ansible.builtin.command: >-
+        kubectl apply --server-side --force-conflicts
+        -f /etc/kubernetes/tigera-operator-{{ calico_version }}.yaml
+      changed_when: false
+
+    - name: Wait for the Calico CRDs
+      ansible.builtin.command: kubectl wait --for condition=established --timeout=120s crd/installations.operator.tigera.io
+      changed_when: false
+
+    - name: Calico installation resource
+      ansible.builtin.template:
+        src: templates/calico-installation.yaml.j2
+        dest: /etc/kubernetes/calico-installation.yaml
+        mode: "0644"
+
+    - name: Install Calico
+      ansible.builtin.command: kubectl apply -f /etc/kubernetes/calico-installation.yaml
+      register: calico_install
+      changed_when: "'unchanged' not in calico_install.stdout"
+
+
+- name: Create join credentials
+  hosts: control_plane[0]
+  become: true
+  gather_facts: false
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  tasks:
+    - name: Bootstrap token (valid 1 hour)
+      ansible.builtin.command: kubeadm token create --ttl 1h
+      register: token
+      changed_when: true
+
+    - name: CA certificate hash
+      ansible.builtin.shell: |
+        set -o pipefail
+        openssl x509 -pubkey -in /etc/kubernetes/pki/ca.crt \
+          | openssl rsa -pubin -outform der 2>/dev/null \
+          | openssl dgst -sha256 -hex | sed 's/^.* //'
+      args:
+        executable: /bin/bash
+      register: ca_hash
+      changed_when: false
+
+    - name: Certificate key for joining control planes
+      ansible.builtin.command: kubeadm certs certificate-key
+      register: cert_key
+      changed_when: false
+      no_log: true
+
+    - name: Upload control-plane certificates (encrypted, deleted after 2 hours)
+      ansible.builtin.command: >-
+        kubeadm init phase upload-certs --upload-certs
+        --certificate-key {{ cert_key.stdout }}
+      changed_when: true
+      no_log: true
+
+    - name: Remember the join credentials
+      ansible.builtin.set_fact:
+        join_token: "{{ token.stdout }}"
+        join_ca_hash: "{{ ca_hash.stdout }}"
+        join_certificate_key: "{{ cert_key.stdout }}"
+      no_log: true
+
+
+- name: Join the other control planes
+  hosts: control_plane[1:]
+  become: true
+  gather_facts: false
+  serial: 1
+  tasks:
+    - name: Join configuration
+      ansible.builtin.template:
+        src: templates/kubeadm-join.yaml.j2
+        dest: /etc/kubernetes/kubeadm-join.yaml
+        mode: "0600"
+
+    - name: kubeadm join (control plane)
+      ansible.builtin.command: kubeadm join --config /etc/kubernetes/kubeadm-join.yaml
+      args:
+        creates: /etc/kubernetes/kubelet.conf
+
+    - name: Point {{ api_hostname }} at this node's own API server
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '\s{{ api_hostname | regex_escape }}$'
+        line: "{{ private_ip }} {{ api_hostname }}"
+
+    - name: Directory for root's kubectl config
+      ansible.builtin.file:
+        path: /root/.kube
+        state: directory
+        mode: "0700"
+
+    - name: kubectl config for root
+      ansible.builtin.copy:
+        src: /etc/kubernetes/admin.conf
+        dest: /root/.kube/config
+        remote_src: true
+        mode: "0600"
+
+
+- name: Join the workers
+  hosts: workers
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Join configuration
+      ansible.builtin.template:
+        src: templates/kubeadm-join.yaml.j2
+        dest: /etc/kubernetes/kubeadm-join.yaml
+        mode: "0600"
+
+    - name: kubeadm join (worker)
+      ansible.builtin.command: kubeadm join --config /etc/kubernetes/kubeadm-join.yaml
+      args:
+        creates: /etc/kubernetes/kubelet.conf
+
+
+- name: Check the cluster and fetch an admin kubeconfig
+  hosts: control_plane[0]
+  become: true
+  gather_facts: false
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  tasks:
+    - name: Label workers
+      ansible.builtin.command: >-
+        kubectl label node {{ item }} node-role.kubernetes.io/worker= --overwrite
+      loop: "{{ groups['workers'] }}"
+      changed_when: false
+
+    - name: Wait until every node is Ready
+      ansible.builtin.command: kubectl wait --for=condition=Ready node --all --timeout=600s
+      changed_when: false
+
+    - name: Read admin.conf
+      ansible.builtin.slurp:
+        src: /etc/kubernetes/admin.conf
+      register: admin_conf
+
+    - name: Local artifacts directory
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/artifacts"
+        state: directory
+        mode: "0700"
+      delegate_to: localhost
+      become: false
+
+    - name: Write artifacts/admin.conf (server = API load balancer)
+      ansible.builtin.copy:
+        dest: "{{ playbook_dir }}/artifacts/admin.conf"
+        mode: "0600"
+        content: >-
+          {{ admin_conf.content | b64decode
+             | replace('https://' ~ api_hostname ~ ':6443', 'https://' ~ api_lb_ip ~ ':6443') }}
+      delegate_to: localhost
+      become: false
+
+    - name: Next step
+      ansible.builtin.debug:
+        msg: >-
+          Cluster ready. export KUBECONFIG={{ playbook_dir }}/artifacts/admin.conf
+          and run digitalocean/cluster/install-addons.sh

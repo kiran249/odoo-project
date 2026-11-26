@@ -19,6 +19,10 @@ spec:
           labels:
             {{- include "op.componentLabels" (list . "backup") | nindent 12 }}
         spec:
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           restartPolicy: Never
           containers:
             - name: backup

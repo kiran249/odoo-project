@@ -3,6 +3,10 @@
 Odoo 18 with PostgreSQL, MinIO, Keycloak, Prometheus and Grafana. Deployed
 to an existing EKS cluster by an existing Jenkins.
 
+> **DigitalOcean:** the same platform on a self-managed kubeadm cluster
+> (2 control planes, 4 worker droplets, private container registry) is in
+> [`digitalocean/`](digitalocean/README.md), with its own Jenkinsfile.
+
 ```
                  ┌──────────── AWS ALB (AWS Load Balancer Controller) ────────────┐
                  │  odoo.example.com      auth.example.com      grafana.example.com │
@@ -32,6 +36,7 @@ to an existing EKS cluster by an existing Jenkins.
 
 ```
 Jenkinsfile                      pipeline: build -> push to ECR -> monitoring -> deploy -> smoke test
+digitalocean/                    same platform on self-managed Kubernetes on DigitalOcean droplets
 docker/odoo/                     Odoo image (OCA modules + init/config/backup scripts)
 docker/minio/                    MinIO built from source
 addons/                          your custom Odoo modules

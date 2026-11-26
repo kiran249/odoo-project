@@ -1,0 +1,19 @@
+# Copy to terraform.tfvars and fill in. terraform.tfvars is git-ignored.
+name   = "odoo-k8s"
+region = "fra1"
+
+control_plane_count = 2
+control_plane_size  = "s-2vcpu-4gb"
+worker_count        = 4
+worker_size         = "s-4vcpu-8gb"
+
+# doctl compute ssh-key list
+ssh_key_fingerprints = ["aa:bb:cc:..."]
+
+# Your public IP(s), e.g. "203.0.113.10/32"
+admin_cidrs = ["203.0.113.10/32"]
+# Admins plus the public IP of the Jenkins agent
+api_allowed_cidrs = ["203.0.113.10/32", "198.51.100.20/32"]
+
+registry_name = "my-company-odoo"
+registry_tier = "basic"

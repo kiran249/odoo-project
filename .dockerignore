@@ -6,3 +6,4 @@ k8s
 Jenkinsfile
 *.md
 **/__pycache__
+digitalocean

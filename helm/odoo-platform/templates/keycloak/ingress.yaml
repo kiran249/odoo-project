@@ -5,15 +5,14 @@ metadata:
   name: keycloak
   labels:
     {{- include "op.componentLabels" (list . "keycloak") | nindent 4 }}
-  {{- include "op.ingressAnnotations" (list . (dict
-      "alb.ingress.kubernetes.io/healthcheck-port" "9000"
-      "alb.ingress.kubernetes.io/healthcheck-path" "/health/ready")) | nindent 2 }}
+  {{- $extra := dict }}
+  {{- if include "op.isAlb" . }}
+  {{- $extra = dict "alb.ingress.kubernetes.io/healthcheck-port" "9000" "alb.ingress.kubernetes.io/healthcheck-path" "/health/ready" }}
+  {{- end }}
+  {{- include "op.ingressAnnotations" (list . $extra) | nindent 2 }}
 spec:
   ingressClassName: {{ .Values.ingress.className }}
-  {{- if .Values.ingress.tls }}
-  tls:
-    - hosts: [{{ .Values.domains.keycloak | quote }}]
-  {{- end }}
+  {{- include "op.ingressTls" (list . "keycloak" .Values.domains.keycloak) | nindent 2 }}
   rules:
     - host: {{ .Values.domains.keycloak | quote }}
       http:

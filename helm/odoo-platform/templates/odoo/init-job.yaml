@@ -20,6 +20,10 @@ spec:
       labels:
         {{- include "op.componentLabels" (list . "odoo-init") | nindent 8 }}
     spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       restartPolicy: Never
       securityContext:
         fsGroup: 101

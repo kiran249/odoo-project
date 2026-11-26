@@ -1,6 +1,9 @@
-{{- $extra := dict "alb.ingress.kubernetes.io/healthcheck-path" "/web/health" }}
+{{- $extra := dict }}
+{{- if include "op.isAlb" . }}
+{{- $_ := set $extra "alb.ingress.kubernetes.io/healthcheck-path" "/web/health" }}
 {{- if .Values.odoo.stickySessions }}
 {{- $_ := set $extra "alb.ingress.kubernetes.io/target-group-attributes" "stickiness.enabled=true,stickiness.lb_cookie.duration_seconds=86400" }}
+{{- end }}
 {{- end }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -11,14 +14,21 @@ metadata:
   {{- include "op.ingressAnnotations" (list . $extra) | nindent 2 }}
 spec:
   ingressClassName: {{ .Values.ingress.className }}
-  {{- if .Values.ingress.tls }}
-  tls:
-    - hosts: [{{ .Values.domains.odoo | quote }}]
-  {{- end }}
+  {{- include "op.ingressTls" (list . "odoo" .Values.domains.odoo) | nindent 2 }}
   rules:
     - host: {{ .Values.domains.odoo | quote }}
       http:
         paths:
+          {{- if .Values.odoo.proxySidecar.enabled }}
+          # nginx in the pod routes /websocket to 8072 and the rest to 8069
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: odoo
+                port:
+                  name: web
+          {{- else }}
           # Real-time bus (chat, notifications) is served by the gevent worker
           - path: /websocket
             pathType: Prefix
@@ -34,3 +44,4 @@ spec:
                 name: odoo
                 port:
                   name: http
+          {{- end }}

@@ -68,3 +68,19 @@ annotations:
 {{- define "op.monitoringEnabled" -}}
 {{- if and .Values.monitoring.enabled (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1") -}}true{{- end -}}
 {{- end }}
+
+{{- define "op.isAlb" -}}
+{{- if eq .Values.ingress.className "alb" -}}true{{- end -}}
+{{- end }}
+
+{{/* op.ingressTls <root> <ingress name> <host> */}}
+{{- define "op.ingressTls" -}}
+{{- $root := index . 0 -}}
+{{- if $root.Values.ingress.tls -}}
+tls:
+  - hosts: [{{ index . 2 | quote }}]
+    {{- if $root.Values.ingress.tlsSecrets }}
+    secretName: {{ index . 1 }}-tls
+    {{- end }}
+{{- end }}
+{{- end }}

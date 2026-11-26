@@ -1,0 +1,26 @@
+# Local API server load balancer for this worker: kubelet and kube-proxy
+# reach {{ api_hostname }}:6443 (127.0.0.1 in /etc/hosts), and HAProxy sends
+# the connection to a healthy control plane over the VPC.
+global
+    log /dev/log local0 warning
+    maxconn 4000
+
+defaults
+    mode tcp
+    log global
+    option tcplog
+    timeout connect 5s
+    # Long-lived watch connections
+    timeout client 1h
+    timeout server 1h
+
+frontend k8s-api
+    bind 127.0.0.1:6443
+    default_backend control-plane
+
+backend control-plane
+    balance roundrobin
+    option tcp-check
+{% for host in groups['control_plane'] %}
+    server {{ host }} {{ hostvars[host].private_ip }}:6443 check inter 3s fall 3 rise 2
+{% endfor %}

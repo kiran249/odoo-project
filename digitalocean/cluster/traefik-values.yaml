@@ -1,0 +1,62 @@
+# Traefik ingress controller behind the DigitalOcean ingress load balancer.
+# The load balancer forwards TCP 80 -> NodePort 30080 and 443 -> 30443 on the
+# workers, with a PROXY protocol header carrying the client address.
+
+deployment:
+  replicas: 2
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+
+resources:
+  requests: { cpu: 100m, memory: 128Mi }
+  limits: { memory: 512Mi }
+
+ingressClass:
+  enabled: true
+  isDefaultClass: true
+  name: traefik
+
+service:
+  spec:
+    type: NodePort
+    externalTrafficPolicy: Cluster
+
+# PROXY protocol is accepted only from the VPC (load balancer, nodes) and the
+# pod network (connections forwarded between nodes by kube-proxy). Change the
+# first entry if you changed vpc_cidr in Terraform.
+ports:
+  web:
+    nodePort: 30080
+    proxyProtocol:
+      trustedIPs: ["10.20.0.0/16", "192.168.0.0/16"]
+    http:
+      redirections:
+        entryPoint:
+          to: websecure
+          scheme: https
+          permanent: true
+  websecure:
+    nodePort: 30443
+    proxyProtocol:
+      trustedIPs: ["10.20.0.0/16", "192.168.0.0/16"]
+    transport:
+      respondingTimeouts:
+        # Traefik's default (60s) is too short for large uploads and long
+        # Odoo requests (limit_time_real is 1200s)
+        readTimeout: 1200s
+
+logs:
+  access:
+    enabled: true

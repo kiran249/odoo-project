@@ -7,11 +7,14 @@
 #      GRAFANA_SSO_NAMESPACE (default odoo-prod): namespace whose Keycloak
 #        Grafana logs in with; its grafana-oidc-client-secret is copied.
 #      KPS_CHART_VERSION / BLACKBOX_CHART_VERSION: pin chart versions.
+#      KPS_VALUES / BLACKBOX_VALUES: values files (default monitoring/*.yaml).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NS="${MONITORING_NAMESPACE:-monitoring}"
 SSO_NS="${GRAFANA_SSO_NAMESPACE:-odoo-prod}"
+KPS_VALUES="${KPS_VALUES:-$ROOT/monitoring/kube-prometheus-stack-values.yaml}"
+BLACKBOX_VALUES="${BLACKBOX_VALUES:-$ROOT/monitoring/blackbox-exporter-values.yaml}"
 
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts >/dev/null 2>&1 || true
 helm repo update prometheus-community >/dev/null
@@ -44,14 +47,14 @@ fi
 helm upgrade --install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
   --namespace "$NS" \
   ${KPS_CHART_VERSION:+--version "$KPS_CHART_VERSION"} \
-  -f "$ROOT/monitoring/kube-prometheus-stack-values.yaml" \
+  -f "$KPS_VALUES" \
   "${sso_args[@]}" \
   --wait --timeout 15m
 
 helm upgrade --install prometheus-blackbox-exporter prometheus-community/prometheus-blackbox-exporter \
   --namespace "$NS" \
   ${BLACKBOX_CHART_VERSION:+--version "$BLACKBOX_CHART_VERSION"} \
-  -f "$ROOT/monitoring/blackbox-exporter-values.yaml" \
+  -f "$BLACKBOX_VALUES" \
   --wait --timeout 10m
 
 echo "Monitoring stack is up to date in namespace ${NS}."

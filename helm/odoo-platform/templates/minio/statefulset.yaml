@@ -16,6 +16,10 @@ spec:
       labels:
         {{- include "op.componentLabels" (list . "minio") | nindent 8 }}
     spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         fsGroup: 1000
         runAsUser: 1000

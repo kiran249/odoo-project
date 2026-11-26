@@ -5,13 +5,10 @@ metadata:
   name: minio-console
   labels:
     {{- include "op.componentLabels" (list . "minio") | nindent 4 }}
-  {{- include "op.ingressAnnotations" (list . (dict "alb.ingress.kubernetes.io/healthcheck-path" "/")) | nindent 2 }}
+  {{- include "op.ingressAnnotations" (list . (ternary (dict "alb.ingress.kubernetes.io/healthcheck-path" "/") (dict) (eq .Values.ingress.className "alb"))) | nindent 2 }}
 spec:
   ingressClassName: {{ .Values.ingress.className }}
-  {{- if .Values.ingress.tls }}
-  tls:
-    - hosts: [{{ .Values.domains.minioConsole | quote }}]
-  {{- end }}
+  {{- include "op.ingressTls" (list . "minio-console" .Values.domains.minioConsole) | nindent 2 }}
   rules:
     - host: {{ .Values.domains.minioConsole | quote }}
       http:

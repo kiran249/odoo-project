@@ -21,9 +21,24 @@ spec:
         {{- include "op.componentLabels" (list . "odoo") | nindent 8 }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/odoo/configmap.yaml") . | sha256sum }}
+        {{- if .Values.odoo.proxySidecar.enabled }}
+        checksum/proxy: {{ include (print $.Template.BasePath "/odoo/proxy-configmap.yaml") . | sha256sum }}
+        {{- end }}
     spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         fsGroup: 101   # odoo group in the official image
+      topologySpreadConstraints:
+        # Prefer replicas on different nodes
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "op.selector" (list . "odoo") | nindent 14 }}
       initContainers:
         {{- include "op.odooConfigInit" . | nindent 8 }}
       containers:
@@ -56,7 +71,28 @@ spec:
               mountPath: /etc/odoo
             - name: data
               mountPath: /var/lib/odoo
+        {{- if .Values.odoo.proxySidecar.enabled }}
+        - name: proxy
+          image: {{ .Values.odoo.proxySidecar.image }}
+          ports:
+            - name: web
+              containerPort: 8080
+          readinessProbe:
+            httpGet: { path: /nginx-health, port: web }
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.odoo.proxySidecar.resources | nindent 12 }}
+          volumeMounts:
+            - name: proxy-config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+        {{- end }}
       volumes:
+        {{- if .Values.odoo.proxySidecar.enabled }}
+        - name: proxy-config
+          configMap:
+            name: odoo-proxy
+        {{- end }}
         - name: config-template
           configMap:
             name: odoo-config

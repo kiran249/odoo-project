@@ -3,3 +3,13 @@
 __pycache__/
 .env
 *.local.yaml
+# DigitalOcean (digitalocean/)
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfvars
+digitalocean/ansible/inventory.ini
+digitalocean/ansible/artifacts/
+jenkins-kubeconfig.yaml
+.docker/
+.deploy-tag

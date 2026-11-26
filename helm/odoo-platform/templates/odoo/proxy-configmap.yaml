@@ -1,0 +1,52 @@
+{{- if .Values.odoo.proxySidecar.enabled }}
+# nginx in the Odoo pod: one port for both the HTTP workers and the websocket
+# (gevent) worker. X-Forwarded-* headers from the ingress are passed through
+# unchanged, so Odoo's proxy_mode sees the real client and scheme.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: odoo-proxy
+  labels:
+    {{- include "op.componentLabels" (list . "odoo") | nindent 4 }}
+data:
+  default.conf: |
+    map $http_upgrade $connection_upgrade {
+        default upgrade;
+        ''      close;
+    }
+
+    server {
+        listen 8080;
+        server_tokens off;
+        client_max_body_size {{ .Values.odoo.proxySidecar.clientMaxBodySize }};
+        proxy_connect_timeout 10s;
+        proxy_send_timeout 720s;
+        proxy_read_timeout 720s;
+
+        location = /nginx-health {
+            access_log off;
+            return 200 "ok\n";
+        }
+
+        location /websocket {
+            proxy_pass http://127.0.0.1:8072;
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-For $http_x_forwarded_for;
+            proxy_set_header X-Forwarded-Host $http_x_forwarded_host;
+            proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+        }
+
+        location / {
+            proxy_pass http://127.0.0.1:8069;
+            proxy_http_version 1.1;
+            proxy_redirect off;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-For $http_x_forwarded_for;
+            proxy_set_header X-Forwarded-Host $http_x_forwarded_host;
+            proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+        }
+    }
+{{- end }}

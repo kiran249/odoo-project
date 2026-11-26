@@ -4,6 +4,15 @@ metadata:
   name: odoo
   labels:
     {{- include "op.componentLabels" (list . "odoo") | nindent 4 }}
+  {{- if and .Values.odoo.stickySessions (eq .Values.ingress.className "traefik") }}
+  annotations:
+    # Traefik sticky sessions: the cookie pins a browser to one Odoo pod
+    traefik.ingress.kubernetes.io/service.sticky.cookie: "true"
+    traefik.ingress.kubernetes.io/service.sticky.cookie.name: odoo_affinity
+    traefik.ingress.kubernetes.io/service.sticky.cookie.secure: "true"
+    traefik.ingress.kubernetes.io/service.sticky.cookie.httponly: "true"
+    traefik.ingress.kubernetes.io/service.sticky.cookie.samesite: lax
+  {{- end }}
 spec:
   selector:
     {{- include "op.selector" (list . "odoo") | nindent 4 }}
@@ -14,3 +23,8 @@ spec:
     - name: websocket
       port: 8072
       targetPort: websocket
+    {{- if .Values.odoo.proxySidecar.enabled }}
+    - name: web
+      port: 8080
+      targetPort: web
+    {{- end }}

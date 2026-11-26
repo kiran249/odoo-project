@@ -1,0 +1,17 @@
+# Kubernetes minor version (packages from pkgs.k8s.io). The exact patch
+# release is whatever kubeadm version that repository installs.
+kubernetes_minor: "1.36"
+
+cluster_name: odoo-k8s
+
+# Name every node uses for the API server. It resolves, through /etc/hosts,
+# to the node's own API server on control planes and to a local HAProxy
+# (balancing across all control planes) on workers. Clients outside the
+# cluster use the API load balancer instead (api_lb_ip, from Terraform).
+api_hostname: k8s-api.internal
+
+pod_cidr: 192.168.0.0/16
+service_cidr: 10.96.0.0/12
+
+# Calico CNI (VXLAN: DigitalOcean firewalls only pass TCP/UDP/ICMP, not IP-in-IP)
+calico_version: v3.33.1

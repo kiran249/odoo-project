@@ -13,20 +13,29 @@ domains:
 # keycloak-admin-password, odoo-oidc-client-secret, grafana-oidc-client-secret
 existingSecret: odoo-platform-secrets
 
+# Pull secrets added to every pod, for images in a private registry
+# (e.g. [{name: regcred}]; the DigitalOcean pipeline creates "regcred").
+imagePullSecrets: []
+
 # Name of the StorageClass for every PVC ("" = cluster default)
 storageClass: gp3
 
 ingress:
+  # alb (EKS, AWS Load Balancer Controller) or traefik (DigitalOcean cluster)
   className: alb
-  # Shared by every ingress; all of them join the same ALB through group.name.
-  annotations:
-    alb.ingress.kubernetes.io/scheme: internet-facing
-    alb.ingress.kubernetes.io/target-type: ip
-    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}, {"HTTPS": 443}]'
-    alb.ingress.kubernetes.io/ssl-redirect: "443"
-    alb.ingress.kubernetes.io/group.name: odoo-platform
-    # alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:REGION:ACCOUNT:certificate/ID
+  # Shared by every ingress, set per environment. With the ALB, e.g.:
+  #   alb.ingress.kubernetes.io/scheme: internet-facing
+  #   alb.ingress.kubernetes.io/target-type: ip
+  #   alb.ingress.kubernetes.io/group.name: odoo-platform
+  #   alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:REGION:ACCOUNT:certificate/ID
+  # With cert-manager:
+  #   cert-manager.io/cluster-issuer: letsencrypt-prod
+  annotations: {}
   tls: true
+  # Store each ingress certificate in a "<ingress-name>-tls" Secret. Turn on
+  # with cert-manager (cert-manager.io/cluster-issuer in annotations); leave
+  # off with the ALB, which takes its certificate from ACM.
+  tlsSecrets: false
 
 monitoring:
   # Create ServiceMonitors / Probes / PrometheusRules / dashboards.
@@ -130,6 +139,18 @@ odoo:
     size: 10Gi
   # Keep users on the same pod (sessions are per pod without shared storage)
   stickySessions: true
+  # nginx in the Odoo pod that serves both / (8069) and /websocket (8072) on
+  # one port (8080). The ingress then sends all paths to that port, so one
+  # sticky cookie keeps a user's page requests and websocket on the same pod.
+  # Needed for sticky sessions with ingress controllers whose stickiness is
+  # per backend port (Traefik). Not needed with the ALB.
+  proxySidecar:
+    enabled: false
+    image: docker.io/nginxinc/nginx-unprivileged:1.28-alpine
+    clientMaxBodySize: 200m
+    resources:
+      requests: { cpu: 20m, memory: 32Mi }
+      limits: { memory: 128Mi }
   autoscaling:
     enabled: false
     minReplicas: 2
